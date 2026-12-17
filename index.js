@@ -8,9 +8,9 @@
  * so the model reads it in the SAME turn and adapts. The step signal (and
  * therefore the session/turn) is never touched.
  *
- * Mechanism (verified against @deepseek-ai/dsh-tools ToolRuntime):
- * - `dispatchScheduledExecution` runs the body behind
- *   `ctx.waterfall('tools/execute', mutableExec, () => dispatchToolBody(exec))`
+ * Mechanism (verified against @deepseek-ai/dsh-tools 0.3.0-rc.3):
+ * - `ToolExecutionPipeline.dispatch` runs the body behind the
+ *   `tools/execute` waterfall
  *   and explicitly passes a mutable exec, so replacing `exec.signal` with a
  *   per-call controller is the intended wrapper move.
  * - `dispatchToolBody` fuses our wrapper signal with the step signal
@@ -20,24 +20,12 @@
  *
  * Loopback HTTP surface for the browser half:
  *   GET  /dsh-tool-interrupt/in-flight?sessionId=...  → running calls
- *   POST /dsh-tool-interrupt/interrupt { sessionId, callId, reason }
+ *   POST /dsh-tool-interrupt/interrupt { sessionId, callId, jobId, reason }
  */
 
 /** Registry key for one in-flight call. */
 function entryKey(sessionId, callId) {
 	return `${sessionId}::${callId}`;
-}
-
-/** Short, display-only preview of the call arguments (never full secrets). */
-function previewArgs(args) {
-	if (args === null || args === undefined) return "";
-	if (typeof args === "string") return args.length > 160 ? `${args.slice(0, 160)}…` : args;
-	try {
-		const text = JSON.stringify(args);
-		return text.length > 160 ? `${text.slice(0, 160)}…` : text;
-	} catch {
-		return String(args).slice(0, 160);
-	}
 }
 
 /** Model-facing result when the interrupt landed before completion. */
@@ -101,29 +89,30 @@ function writeJson(res, status, body) {
 
 /** Host loader entry. */
 export function apply(ctx) {
-	/** callId-keyed live registry of dispatched tool calls. */
+	/** Session- and call-ID-keyed live registry of dispatched tool calls. */
 	const inFlight = new Map();
 
 	// Around every dispatched tool body: give the call its own abort signal,
 	// track it, and — when the user interrupted it — author the reason into
 	// the tool result the model reads in the same turn.
 	ctx.on("tools/execute", async (exec, next) => {
-		const sessionId = exec.agent?.id ?? "(no-agent)";
+		if (exec.agent === undefined || exec.parent !== undefined) return next();
+		const sessionId = exec.agent.id;
 		const key = entryKey(sessionId, exec.callId);
 		const controller = new AbortController();
 		const entry = {
 			callId: exec.callId,
 			name: exec.name,
-			argsPreview: previewArgs(exec.arguments),
+			jobId: undefined,
 			sessionId,
-			nested: exec.parent !== undefined,
 			startedAt: Date.now(),
 			controller,
 			interrupted: false,
 			reason: ""
 		};
 		inFlight.set(key, entry);
-		exec.signal = controller.signal;
+		const upstreamSignal = exec.signal;
+		exec.signal = upstreamSignal ? AbortSignal.any([upstreamSignal, controller.signal]) : controller.signal;
 		try {
 			const result = await next();
 			if (entry.interrupted) {
@@ -133,9 +122,20 @@ export function apply(ctx) {
 			}
 			return result;
 		} finally {
-			inFlight.delete(key);
+			exec.signal = upstreamSignal;
+			if (inFlight.get(key) === entry) inFlight.delete(key);
 		}
 	});
+
+	// rc.3 records the producer's tool call in each Session job registration.
+	// Use that ID relationship rather than guessing from display text.
+	ctx.on("session/event", (session, event) => {
+		if (event.type !== "job/registered") return;
+		const job = event.data;
+		if (!job.toolCall || job.owner !== session.id) return;
+		const entry = inFlight.get(entryKey(session.id, job.toolCall.callId));
+		if (entry && entry.jobId === undefined) entry.jobId = job.jobId;
+	}, { global: true });
 
 	// Wait for the web server service: at cold boot this plugin may load
 	// before the webServer service is ready, and a synchronous ctx.get would
@@ -148,69 +148,85 @@ export function apply(ctx) {
 		// disposed fiber then unregisters its routes, so a reload (HMR or manager
 		// cycle) re-registers cleanly instead of dying on "duplicate exact route".
 		const disposeInFlight = webServer.register({
-		kind: "exact",
-		path: "/dsh-tool-interrupt/in-flight",
-		handler: async (req, res) => {
-			if (req.method !== "GET") {
-				writeJson(res, 405, { ok: false, reason: "method-not-allowed" });
-				return;
-			}
-			const sessionId = new URL(req.url, "http://localhost").searchParams.get("sessionId");
-			const calls = [];
-			for (const entry of inFlight.values()) {
-				if (sessionId && entry.sessionId !== sessionId) continue;
-				calls.push({
-					callId: entry.callId,
-					name: entry.name,
-					argsPreview: entry.argsPreview,
-					sessionId: entry.sessionId,
-					nested: entry.nested,
-					startedAt: entry.startedAt,
-					interrupted: entry.interrupted,
-					reason: entry.interrupted ? entry.reason : undefined
-				});
-			}
-			writeJson(res, 200, { ok: true, calls });
-		}
-	});
+			kind: "exact",
+			path: "/dsh-tool-interrupt/in-flight",
+			auth: "required",
+			handler: async (req, res, peer) => {
+				if (peer?.principal?.kind !== "owner") {
+					writeJson(res, 403, { ok: false, reason: "owner-required" });
+					return;
+				}
 
-	const disposeInterrupt = webServer.register({
-		kind: "exact",
-		path: "/dsh-tool-interrupt/interrupt",
-		handler: async (req, res) => {
-			if (req.method !== "POST") {
-				writeJson(res, 405, { ok: false, reason: "method-not-allowed" });
-				return;
+				if (req.method !== "GET") {
+					writeJson(res, 405, { ok: false, reason: "method-not-allowed" });
+					return;
+				}
+				const sessionId = new URL(req.url, "http://localhost").searchParams.get("sessionId");
+				const calls = [];
+				for (const entry of inFlight.values()) {
+					if (entry.jobId === undefined || (sessionId && entry.sessionId !== sessionId)) continue;
+					calls.push({
+						callId: entry.callId,
+						name: entry.name,
+						jobId: entry.jobId,
+						sessionId: entry.sessionId,
+						startedAt: entry.startedAt,
+						interrupted: entry.interrupted,
+						reason: entry.interrupted ? entry.reason : undefined
+					});
+				}
+				writeJson(res, 200, { ok: true, calls });
 			}
-			let body;
-			try {
-				body = await readJsonBody(req);
-			} catch {
-				writeJson(res, 400, { ok: false, reason: "invalid-json" });
-				return;
-			}
-			const sessionId = typeof body.sessionId === "string" && body.sessionId !== "" ? body.sessionId : null;
-			const callId = typeof body.callId === "string" && body.callId !== "" ? body.callId : null;
-			const reason = typeof body.reason === "string" ? body.reason.trim() : "";
-			if (!sessionId || !callId) {
-				writeJson(res, 400, { ok: false, reason: "missing-session-id-or-call-id" });
-				return;
-			}
-			const entry = inFlight.get(entryKey(sessionId, callId));
-			if (!entry) {
-				writeJson(res, 404, { ok: false, reason: "not-running" });
-				return;
-			}
-			entry.interrupted = true;
-			entry.reason = reason;
-			entry.controller.abort(new Error(`user interrupt${reason !== "" ? `: ${reason}` : ""}`));
-			writeJson(res, 200, { ok: true, callId: entry.callId, name: entry.name });
-		}
-	});
+		});
 
-	scope.effect(() => () => {
-		disposeInFlight();
-		disposeInterrupt();
-	}, "dsh-tool-interrupt: routes");
+		const disposeInterrupt = webServer.register({
+			kind: "exact",
+			path: "/dsh-tool-interrupt/interrupt",
+			auth: "required",
+			handler: async (req, res, peer) => {
+				if (peer?.principal?.kind !== "owner") {
+					writeJson(res, 403, { ok: false, reason: "owner-required" });
+					return;
+				}
+
+				if (req.method !== "POST") {
+					writeJson(res, 405, { ok: false, reason: "method-not-allowed" });
+					return;
+				}
+				let body;
+				try {
+					body = await readJsonBody(req);
+				} catch {
+					writeJson(res, 400, { ok: false, reason: "invalid-json" });
+					return;
+				}
+				if (body === null || typeof body !== "object" || Array.isArray(body)) {
+					writeJson(res, 400, { ok: false, reason: "invalid-json" });
+					return;
+				}
+				const sessionId = typeof body.sessionId === "string" && body.sessionId !== "" ? body.sessionId : null;
+				const callId = typeof body.callId === "string" && body.callId !== "" ? body.callId : null;
+				const jobId = typeof body.jobId === "string" && body.jobId !== "" ? body.jobId : null;
+				const reason = typeof body.reason === "string" ? body.reason.trim() : "";
+				if (!sessionId || !callId || !jobId) {
+					writeJson(res, 400, { ok: false, reason: "missing-session-id-call-id-or-job-id" });
+					return;
+				}
+				const entry = inFlight.get(entryKey(sessionId, callId));
+				if (!entry || entry.jobId !== jobId || entry.interrupted) {
+					writeJson(res, 404, { ok: false, reason: "not-running" });
+					return;
+				}
+				entry.interrupted = true;
+				entry.reason = reason;
+				entry.controller.abort(new Error(`user interrupt${reason !== "" ? `: ${reason}` : ""}`));
+				writeJson(res, 200, { ok: true, callId: entry.callId, name: entry.name });
+			}
+		});
+
+		scope.effect(() => () => {
+			disposeInFlight();
+			disposeInterrupt();
+		}, "dsh-tool-interrupt: routes");
 	});
 }

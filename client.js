@@ -3,9 +3,9 @@
 // Loaded by dsh-client-modules and executed through the vendored cordis
 // Loader's lazy-CJS module table (window.__ModuleLoader__.load).
 //
-// UI strategy: REPLACE the native stop behavior of the session-header 后台任务
-// menu. A capture-phase click interceptor hijacks the first press of a row's
-// stop button (`button[data-kill-state]`, two-press native kill) when the row
+// UI strategy: REPLACE the native stop behavior of the Session panel's 后台任务 section.
+// A capture-phase click interceptor hijacks the first press of a row's
+// stop button (`button[data-stop-state]`, two-press native kill) when the row
 // maps to an in-flight model tool call: a minimal "为何中断" dialog opens — one
 // textarea (optional reason) and two buttons. Confirm interrupts ONLY that
 // call; the reason returns to the model as that call's tool result and the
@@ -20,7 +20,7 @@ window.__ModuleLoader__.load({
 
 		// ============ shared state ============
 		let dialogOpen = false
-		/** The in-flight call the user asked to interrupt: {sessionId, callId, name}. */
+		/** The in-flight call the user asked to interrupt: {sessionId, callId, jobId, name}. */
 		let dialogTarget = null
 		const listeners = new Set()
 		/** Cached in-flight top-level calls, refreshed by the background poller. */
@@ -55,67 +55,38 @@ window.__ModuleLoader__.load({
 				.catch(() => ({ ok: false, calls: [] }))
 		}
 
-		function postInterrupt(sessionId, callId, reason) {
+		function postInterrupt(sessionId, callId, jobId, reason) {
 			return fetch('/dsh-tool-interrupt/interrupt', {
 				method: 'POST',
 				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify({ sessionId: sessionId, callId: callId, reason: reason }),
+				body: JSON.stringify({ sessionId: sessionId, callId: callId, jobId: jobId, reason: reason }),
 			})
 				.then((r) => r.json())
 				.catch(() => ({ ok: false }))
 		}
 
-		// ============ native stop interception (jobs menu row stop) ============
-		// The session-header 后台任务 menu renders one two-press stop button per
-		// running row: `button[data-kill-state]` (idle → armed → kill through the
-		// job controller). We hijack the FIRST press when the row maps to an
-		// in-flight model tool call; other rows keep the native behavior.
-
-		var STOP_TITLE_PREFIXES = ['停止任务 ', 'Stop task ']
-
-		function rowLabelOf(btn) {
-			var title = btn.getAttribute('title') || btn.getAttribute('aria-label') || ''
-			for (var i = 0; i < STOP_TITLE_PREFIXES.length; i++) {
-				var p = STOP_TITLE_PREFIXES[i]
-				if (title.startsWith(p)) return title.slice(p.length)
-			}
-			return title
-		}
-
-		/** Unescape the JSON-stringified args preview back to raw text. */
-		function unescapePreview(preview) {
-			return String(preview || '').replace(/\\"/g, '"').replace(/\\\\/g, '\\').replace(/\\n/g, ' ')
-		}
-
-		function matchesCall(call, label) {
-			if (!label) return false
-			var hay = unescapePreview(call.argsPreview).replace(/["\\]/g, '')
-			var long = label.replace(/["\\]/g, '').slice(0, 40)
-			if (long && hay.indexOf(long) >= 0) return true
-			var short = label.replace(/["\\]/g, '').slice(0, 12)
-			return !!short && hay.indexOf(short) >= 0
-		}
-
+		// Only the Background jobs section, not other Session panel activities,
+		// participates. DSH 0.3 gives the row text its own language-independent
+		// DOM hook, so a localized tooltip is no longer used for matching.
 		function onClickCapture(e) {
 			if (e.defaultPrevented) return
 			var target = e.target
-			var btn = target && target.closest ? target.closest('button[data-kill-state]') : null
-			if (!btn) return
-			if (btn.getAttribute('data-kill-state') !== 'idle') return
-			// Synchronous decision from the poller cache: hijack only when this
-			// row maps to a live model tool call; else let the native kill run.
-			var label = rowLabelOf(btn)
-			var hit = null
-			for (var i = 0; i < cachedCalls.length; i++) {
-				if (matchesCall(cachedCalls[i], label)) { hit = cachedCalls[i]; break }
-			}
-			// eslint-disable-next-line no-console
-			console.info('[dsh-tool-interrupt] stop pressed', { label: label, cached: cachedCalls.length, matched: hit ? hit.callId : null })
-			if (!hit) return
+			var btn = target && target.closest ? target.closest('button[data-stop-state="idle"]') : null
+			if (!btn || !btn.closest('[data-session-panel-activities="background-jobs"]')) return
+			var row = btn.closest('[data-activity-row]')
+			var jobId = row?.getAttribute('data-activity-row')
+			if (!jobId) return
+
+			// A detached job is not a running tool call. Match the registered
+			// job ID (never command text); leave unmatched rows to the native UI.
+			var hits = cachedCalls.filter(function (call) {
+				return !call.interrupted && call.jobId === jobId
+			})
+			if (hits.length !== 1) return
 			e.preventDefault()
 			e.stopPropagation()
 			e.stopImmediatePropagation()
-			openDialog(hit)
+			openDialog(hits[0])
 		}
 
 		// ============ interrupt dialog ============
@@ -140,7 +111,7 @@ window.__ModuleLoader__.load({
 				var t = dialogTarget
 				closeDialog()
 				if (!t) return
-				postInterrupt(t.sessionId, t.callId, reason)
+				postInterrupt(t.sessionId, t.callId, t.jobId, reason)
 			}
 
 			var onKeyDown = function (e) {
