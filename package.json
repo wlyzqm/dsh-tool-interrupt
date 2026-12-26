@@ -1,8 +1,8 @@
 {
   "name": "dsh-tool-interrupt",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "engines": {
-    "dsh": "0.3.0-rc.3 || 0.3.0-rc.4"
+    "dsh": "0.3.0-rc.3 || 0.3.0-rc.4 || 0.3.0-rc.5"
   },
   "description": "Per-tool-call manual interrupt for DeepSeek Harness: interrupting one running tool call asks for a reason first, aborts only that call, and returns the reason to the model as that call's tool result so the turn continues. 单工具级手动中断：先填理由，只中断该次工具调用，理由作为工具结果回传给模型，会话不中断。",
   "license": "MIT",

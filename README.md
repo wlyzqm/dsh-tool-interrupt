@@ -15,7 +15,7 @@ English summary: per-tool-call manual interrupt for DeepSeek Harness. A row's st
 
 ## 兼容性
 
-v0.1.2 对应 DeepSeek Harness **0.3.0-rc.3 和 0.3.0-rc.4** 的 Web 界面：原来的顶部菜单已移入会话面板。本版只声明已验证的运行时；不覆盖其他预发布版本或桌面客户端。
+v0.1.3 对应 DeepSeek Harness **0.3.0-rc.3、0.3.0-rc.4 与 0.3.0-rc.5** 的 Web 界面：原来的顶部菜单已移入会话面板。本版只声明已验证的运行时；不覆盖其他预发布版本或桌面客户端。0.4.0-alpha.1 将仍在前台执行的附属任务从「后台任务」区块隐藏，不能通过现有入口选择中断，暂不声明支持。
 
 ## 安装
 
